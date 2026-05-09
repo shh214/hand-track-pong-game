@@ -96,8 +96,12 @@
     scoreBoardTopRatio: 0.33,
     /** 胜利提示显示时长（毫秒） */
     winBannerMs: 2800,
-    palmMinFingerExtended: 3,
-    palmFingerRatio: 1.05,
+    palmMinFingerExtended: 5,
+    palmFingerRatio: 1.08,
+    /** 手指在 PIP（拇指用 IP）关节处的最小伸直角度，越大越严格 */
+    palmMinStraightAngleDeg: 155,
+    /** 指尖横向展开最小倍率（相对掌宽），用于过滤并拢手指 */
+    palmMinTipSpreadRatio: 0.7,
     /**
      * 推理时水平翻转输入（前置摄像头建议 true，利于检出；返回坐标仍是原始视频像素系）。
      * 勿与 mirrorCanvasX 同时当作「同一开关」——再对 x 做画布镜像会导致左右对调。
@@ -212,20 +216,46 @@
     return Math.hypot(dx, dy);
   }
 
+  function angleDegAt(a, b, c) {
+    if (!a || !b || !c) return 0;
+    const v1x = a[0] - b[0];
+    const v1y = a[1] - b[1];
+    const v2x = c[0] - b[0];
+    const v2y = c[1] - b[1];
+    const n1 = Math.hypot(v1x, v1y);
+    const n2 = Math.hypot(v2x, v2y);
+    if (n1 < 1e-6 || n2 < 1e-6) return 0;
+    const cos = (v1x * v2x + v1y * v2y) / (n1 * n2);
+    const cc = Math.max(-1, Math.min(1, cos));
+    return (Math.acos(cc) * 180) / Math.PI;
+  }
+
   function isOpenPalm(lm) {
     if (!lm || lm.length < 21) return false;
     const wrist = lm[0];
     const tips = [8, 12, 16, 20];
+    const pips = [6, 10, 14, 18];
     const mcps = [5, 9, 13, 17];
     let ext = 0;
     for (let i = 0; i < 4; i++) {
       const tip = lm[tips[i]];
+      const pip = lm[pips[i]];
       const mcp = lm[mcps[i]];
-      if (dist2D(tip, wrist) > dist2D(mcp, wrist) * PARAM.palmFingerRatio) ext++;
+      if (!tip || !pip || !mcp) continue;
+      const longEnough = dist2D(tip, wrist) > dist2D(mcp, wrist) * PARAM.palmFingerRatio;
+      const straightEnough = angleDegAt(mcp, pip, tip) >= PARAM.palmMinStraightAngleDeg;
+      if (longEnough && straightEnough) ext++;
     }
     const tTip = lm[4], tIp = lm[3], tMcp = lm[2];
-    if (tTip && tIp && tMcp && dist2D(tTip, wrist) > dist2D(tIp, wrist) * 1.05) ext++;
-    return ext >= PARAM.palmMinFingerExtended;
+    if (tTip && tIp && tMcp) {
+      const thumbLongEnough = dist2D(tTip, wrist) > dist2D(tMcp, wrist) * PARAM.palmFingerRatio;
+      const thumbStraightEnough = angleDegAt(tMcp, tIp, tTip) >= PARAM.palmMinStraightAngleDeg - 5;
+      if (thumbLongEnough && thumbStraightEnough) ext++;
+    }
+    const palmWidth = dist2D(lm[5], lm[17]);
+    const tipSpread = dist2D(lm[8], lm[20]);
+    const spreadEnough = palmWidth > 1e-6 && tipSpread >= palmWidth * PARAM.palmMinTipSpreadRatio;
+    return ext >= PARAM.palmMinFingerExtended && spreadEnough;
   }
 
   function palmCenter(lm) {
@@ -704,9 +734,10 @@
         s.line(s.width / 2, 0, s.width / 2, s.height);
 
         s.noStroke();
-        s.fill(220, 230, 255, 230);
+        s.fill(80, 150, 255, 235);
         s.rectMode(s.CENTER);
         s.rect(inset + pw / 2, paddleLeftY, pw, ph, 4);
+        s.fill(255, 90, 90, 235);
         s.rect(s.width - inset - pw / 2, paddleRightY, pw, ph, 4);
 
         s.fill(255, 210, 120, 240);
