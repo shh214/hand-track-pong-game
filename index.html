@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="favicon.ico" type="image/x-icon" />
+  <title>手势 Pong（p5 + MediaPipe Hands）</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    /* 摄像头全屏作为背景 */
+    #cam {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 100vw;
+      height: 100vh;
+      opacity: 1;
+      pointer-events: none;
+      object-fit: cover;
+      z-index: 0;
+      transform: scaleX(-1);
+      transform-origin: center center;
+    }
+    #p5-root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      background: rgba(0, 0, 0, 0.5);
+    }
+    #game-layer {
+      position: relative;
+      z-index: 0;
+    }
+    #hand-overlay {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      pointer-events: none;
+      display: block;
+    }
+    #game-layer canvas.p5Canvas {
+      display: block;
+      width: 100vw !important;
+      height: 100vh !important;
+    }
+  </style>
+  <!-- 顺序重要：Mediapipe hands 先把 Hands 挂到 globalThis；再 TF；再 hand-pose-detection UMD -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.9.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection@2.0.1/dist/hand-pose-detection.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.7.0/lib/p5.min.js"></script>
+</head>
+<body>
+  <video id="cam" playsinline muted autoplay></video>
+  <main id="p5-root">
+    <div id="game-layer"></div>
+    <canvas id="hand-overlay" aria-hidden="true"></canvas>
+  </main>
+
+  <script>
+(function () {
+  'use strict';
+
+  const PARAM = {
+    paddleW: 14,
+    paddleH: Math.min(140, window.innerHeight * 0.18),
+    paddleInset: 28,
+    /** 越大越跟手（每帧 lerp 比例） */
+    paddleSmooth: 0.52,
+    ballR: 10,
+    ballSpeedMin: 9,
+    ballSpeedMax: 16,
+    ballSpeedGrow: 1.05,
+    /** 挡板反弹：速度与水平方向最小夹角（度），避免贴边几乎水平「刮」向上下墙 */
+    ballMinBounceAngleDeg: 22,
+    /** 与水平最大夹角（度），避免过于垂直钉在上下往返 */
+    ballMaxBounceAngleDeg: 65,
+    /**
+     * 击中挡板时附加纵向速度：按击中点在挡板上的位置 -1…1 缩放，数值约为最大增量量级
+     */
+    ballPaddleCurve: 8,
+    /** 约定局：一方先到该分数即胜，双方分数清零 */
+    winScoreTo: 3,
+    /** 计分数字基础字号（会按屏幕宽高二次约束） */
+    scoreDisplaySize: 180,
+    /** 记分板占屏幕上部高度比例 */
+    scoreBoardTopRatio: 0.33,
+    /** 胜利提示显示时长（毫秒） */
+    winBannerMs: 2800,
+    palmMinFingerExtended: 3,
+    palmFingerRatio: 1.05,
+    /**
+     * 推理时水平翻转输入（前置摄像头建议 true，利于检出；返回坐标仍是原始视频像素系）。
+     * 勿与 mirrorCanvasX 同时当作「同一开关」——再对 x 做画布镜像会导致左右对调。
+     */
+    detectFlipHorizontal: true,
+    /** 是否把视频 x 映射为「照镜子」方向；默认 false，与物理左/右一致 */
+    mirrorCanvasX: false,
+    /** `mediapipe`：浏览器 WASM，不依赖 tfhub（国内网络更稳）；`tfjs`：纯 TFJS，权重从 tfhub 拉取 */
+    hpRuntime: 'mediapipe',
+    /** MediaPipe Hands：`lite` 更省算力，`full` 更准 */
+    hpModelType: 'lite',
+    hpMaxHands: 2,
+    /** 仅 Palm 控制：未张掌时不控制挡板 */
+    fallbackWristIfNotPalm: false,
+    palmHoldFrames: 12,
+    showLandmarks: true,
+    showSkeleton: true,
+    landmarkPointSize: 5,
+    detectCooldownIdleMs: 32,
+    detectCooldownRoundMs: 48,
+    simplifyLandmarksDuringRound: false,
+    /** 降低视频分辨率，减轻 TF 推理负担 */
+    camIdealWidth: 640,
+    camIdealHeight: 480,
+  };
+
+  const urlParams = new URLSearchParams(window.location.search);
+  const DEBUG = urlParams.has('debug');
+  const SHOW_LANDMARKS = urlParams.has('nolandmarks') ? false : PARAM.showLandmarks;
+  if (urlParams.has('tfjs')) PARAM.hpRuntime = 'tfjs';
+  if (urlParams.get('mirror') === '1') PARAM.mirrorCanvasX = true;
+  if (urlParams.get('mirror') === '0') PARAM.mirrorCanvasX = false;
+
+  let videoEl;
+  let handDetector = null;
+  let modelReady = false;
+  let bootError = '';
+  let lastDetectErr = '';
+  let lastHandCount = 0;
+
+  let latestHands = [];
+
+  let detectBusy = false;
+  let lastDetectEndAt = 0;
+
+  let lastGoodLeftY = null;
+  let lastGoodRightY = null;
+  let holdLeftRem = 0;
+  let holdRightRem = 0;
+
+  var HAND_SKELETON_PAIRS = [
+    [0, 1], [1, 2], [2, 3], [3, 4],
+    [0, 5], [5, 6], [6, 7], [7, 8],
+    [0, 9], [9, 10], [10, 11], [11, 12],
+    [0, 13], [13, 14], [14, 15], [15, 16],
+    [0, 17], [17, 18], [18, 19], [19, 20],
+    [5, 9], [9, 13], [13, 17],
+  ];
+
+  let leftTargetY = null;
+  let rightTargetY = null;
+  let leftPalmSeen = false;
+  let rightPalmSeen = false;
+
+  let paddleLeftY;
+  let paddleRightY;
+
+  let ballX, ballY, ballVx, ballVy, ballSpeed;
+  let scoreLeft = 0;
+  let scoreRight = 0;
+  let roundActive = false;
+  let winnerBannerText = '';
+  let winnerBannerUntil = 0;
+
+  let canvasW = window.innerWidth;
+  let canvasH = window.innerHeight;
+
+  let handOverlay;
+  let handCtx;
+
+  /** 保持 |vx| 方向符号，把速度方向限制在与水平 [minDeg,maxDeg] 夹角之间，再缩放到 targetSpeed */
+  function clampBallVelocityFromHorizontal(vx, vy, targetSpeed) {
+    var dir = vx >= 0 ? 1 : -1;
+    var ux = Math.abs(vx);
+    var uy = vy;
+    var minR = (PARAM.ballMinBounceAngleDeg * Math.PI) / 180;
+    var maxR = (PARAM.ballMaxBounceAngleDeg * Math.PI) / 180;
+    var ang = Math.atan2(uy, ux);
+    var mag = Math.abs(ang);
+    mag = Math.min(maxR, Math.max(minR, mag));
+    var a = (ang >= 0 ? 1 : -1) * mag;
+    var s = Math.min(PARAM.ballSpeedMax, Math.max(0, targetSpeed));
+    return { vx: dir * s * Math.cos(a), vy: s * Math.sin(a) };
+  }
+
+  function applyPaddleHit(py, halfH, newBallX) {
+    ballX = newBallX;
+    ballVx *= -1;
+    var norm = halfH > 1e-6 ? (ballY - py) / halfH : 0;
+    norm = Math.max(-1, Math.min(1, norm));
+    ballVy += norm * PARAM.ballPaddleCurve;
+    var sp0 = Math.hypot(ballVx, ballVy);
+    var sp1 = sp0 * PARAM.ballSpeedGrow;
+    var v = clampBallVelocityFromHorizontal(ballVx, ballVy, sp1);
+    ballVx = v.vx;
+    ballVy = v.vy;
+  }
+
+  function dist2D(a, b) {
+    const dx = a[0] - b[0];
+    const dy = a[1] - b[1];
+    return Math.hypot(dx, dy);
+  }
+
+  function isOpenPalm(lm) {
+    if (!lm || lm.length < 21) return false;
+    const wrist = lm[0];
+    const tips = [8, 12, 16, 20];
+    const mcps = [5, 9, 13, 17];
+    let ext = 0;
+    for (let i = 0; i < 4; i++) {
+      const tip = lm[tips[i]];
+      const mcp = lm[mcps[i]];
+      if (dist2D(tip, wrist) > dist2D(mcp, wrist) * PARAM.palmFingerRatio) ext++;
+    }
+    const tTip = lm[4], tIp = lm[3], tMcp = lm[2];
+    if (tTip && tIp && tMcp && dist2D(tTip, wrist) > dist2D(tIp, wrist) * 1.05) ext++;
+    return ext >= PARAM.palmMinFingerExtended;
+  }
+
+  function palmCenter(lm) {
+    const idx = [0, 5, 9, 13, 17];
+    let sx = 0, sy = 0, n = 0;
+    for (const i of idx) {
+      if (lm[i]) { sx += lm[i][0]; sy += lm[i][1]; n++; }
+    }
+    if (!n) return null;
+    return { x: sx / n, y: sy / n };
+  }
+
+  /** 掌心映射到「游戏画布」坐标（与挡板同一空间） */
+  function mapVideoToCanvas(vx, vy, cw, ch) {
+    const w = videoEl && videoEl.videoWidth ? videoEl.videoWidth : 1;
+    const h = videoEl && videoEl.videoHeight ? videoEl.videoHeight : 1;
+    let x = (vx / w) * cw;
+    let y = (vy / h) * ch;
+    if (PARAM.mirrorCanvasX) x = cw - x;
+    return { x, y };
+  }
+
+  function getLandmarks(h) {
+    if (!h) return null;
+    var lm = h.landmarks;
+    if (lm && lm.length >= 21) {
+      var first = lm[0];
+      if (Array.isArray(first)) return lm;
+      return lm.map(function (k) {
+        return [k.x, k.y, k.z != null ? k.z : 0];
+      });
+    }
+    if (h.keypoints && h.keypoints.length >= 21) {
+      return h.keypoints.map(function (kp) {
+        return [kp.x, kp.y, kp.z != null ? kp.z : 0];
+      });
+    }
+    return null;
+  }
+
+  function landmarkXY(L) {
+    if (!L) return [0, 0];
+    if (Array.isArray(L)) return [L[0], L[1]];
+    return [L.x, L.y];
+  }
+
+  function handConfidence(h) {
+    if (h.handInViewConfidence != null) return h.handInViewConfidence;
+    if (h.score != null) return h.score;
+    return 1;
+  }
+
+  function palmDepth(lm) {
+    if (!lm || lm.length < 21) return null;
+    var idx = [0, 5, 9, 13, 17];
+    var sz = 0;
+    var n = 0;
+    for (var i = 0; i < idx.length; i++) {
+      var p = lm[idx[i]];
+      if (!p || p.length < 3 || p[2] == null || !isFinite(p[2])) continue;
+      sz += p[2];
+      n++;
+    }
+    if (!n) return null;
+    return sz / n;
+  }
+
+  /** 控制挡板用的参考点：仅张掌时返回掌心 */
+  function controlPointForHand(lm) {
+    if (!lm || lm.length < 21) return null;
+    if (isOpenPalm(lm)) return palmCenter(lm);
+    return null;
+  }
+
+  function runNativeHandDetection() {
+    return new Promise(function (resolve, reject) {
+      if (!handDetector || !videoEl || videoEl.readyState < 2) {
+        resolve([]);
+        return;
+      }
+      handDetector
+        .estimateHands(videoEl, {
+          flipHorizontal: PARAM.detectFlipHorizontal,
+          staticImageMode: false,
+        })
+        .then(function (hands) {
+          resolve(Array.isArray(hands) ? hands : []);
+        })
+        .catch(reject);
+    });
+  }
+
+  function scheduleHandDetection(roundActive) {
+    if (detectBusy || !modelReady || !videoEl || videoEl.readyState < 2) return;
+    if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+    var now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    var gap = roundActive ? PARAM.detectCooldownRoundMs : PARAM.detectCooldownIdleMs;
+    if (now - lastDetectEndAt < gap) return;
+
+    detectBusy = true;
+    runNativeHandDetection()
+      .then(function (hands) {
+        latestHands = hands;
+        lastHandCount = hands ? hands.length : 0;
+        lastDetectErr = '';
+      })
+      .catch(function (e) {
+        lastDetectErr = (e && e.message) ? e.message : String(e);
+      })
+      .finally(function () {
+        detectBusy = false;
+        lastDetectEndAt = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+      });
+  }
+
+  function processHandPredictions(hands, cw, ch) {
+    leftTargetY = null;
+    rightTargetY = null;
+    leftPalmSeen = false;
+    rightPalmSeen = false;
+
+    let bestLeft = null;
+    let bestRight = null;
+
+    if (hands && hands.length) {
+      for (let i = 0; i < hands.length; i++) {
+        const h = hands[i];
+        const lm = getLandmarks(h);
+        if (!lm) continue;
+        const pt = controlPointForHand(lm);
+        if (!pt) continue;
+        const m = mapVideoToCanvas(pt.x, pt.y, cw, ch);
+        const half = cw / 2;
+        const side = m.x < half ? 'left' : 'right';
+        const conf = handConfidence(h);
+        const depth = palmDepth(lm);
+        if (side === 'left') {
+          const preferLeft =
+            !bestLeft ||
+            (depth != null && bestLeft.depth != null
+              ? depth < bestLeft.depth
+              : conf > bestLeft.conf);
+          if (preferLeft) bestLeft = { y: m.y, conf, depth };
+        } else {
+          const preferRight =
+            !bestRight ||
+            (depth != null && bestRight.depth != null
+              ? depth < bestRight.depth
+              : conf > bestRight.conf);
+          if (preferRight) bestRight = { y: m.y, conf, depth };
+        }
+      }
+    }
+
+    if (bestLeft) {
+      leftTargetY = bestLeft.y;
+      leftPalmSeen = true;
+      lastGoodLeftY = bestLeft.y;
+      holdLeftRem = PARAM.palmHoldFrames;
+    } else if (holdLeftRem > 0 && lastGoodLeftY != null) {
+      leftTargetY = lastGoodLeftY;
+      leftPalmSeen = true;
+      holdLeftRem--;
+    }
+
+    if (bestRight) {
+      rightTargetY = bestRight.y;
+      rightPalmSeen = true;
+      lastGoodRightY = bestRight.y;
+      holdRightRem = PARAM.palmHoldFrames;
+    } else if (holdRightRem > 0 && lastGoodRightY != null) {
+      rightTargetY = lastGoodRightY;
+      rightPalmSeen = true;
+      holdRightRem--;
+    }
+  }
+
+  function drawHandsOnOverlay(cw, ch, roundActive) {
+    if (!handCtx || !handOverlay) return;
+    handCtx.clearRect(0, 0, handOverlay.width, handOverlay.height);
+    if (!SHOW_LANDMARKS || !latestHands || !latestHands.length) return;
+
+    var simple = !!roundActive && PARAM.simplifyLandmarksDuringRound;
+    var fingerTips = [4, 8, 12, 16, 20];
+
+    for (var hi = 0; hi < latestHands.length; hi++) {
+      var hand = latestHands[hi];
+      var lm = getLandmarks(hand);
+      if (!lm) continue;
+      var pc = controlPointForHand(lm);
+      if (!pc) continue;
+      var sidePt = mapVideoToCanvas(pc.x, pc.y, cw, ch);
+      var isLeft = sidePt.x < cw / 2;
+      var r = isLeft ? 100 : 80;
+      var g = isLeft ? 255 : 200;
+      var b = isLeft ? 160 : 255;
+
+      if (!simple && PARAM.showSkeleton) {
+        handCtx.strokeStyle = 'rgba(' + r + ',' + g + ',' + b + ',0.88)';
+        handCtx.lineWidth = 2;
+        for (var e = 0; e < HAND_SKELETON_PAIRS.length; e++) {
+          var ia = HAND_SKELETON_PAIRS[e][0];
+          var ib = HAND_SKELETON_PAIRS[e][1];
+          var ax = landmarkXY(lm[ia]);
+          var bx = landmarkXY(lm[ib]);
+          var A = mapVideoToCanvas(ax[0], ax[1], cw, ch);
+          var B = mapVideoToCanvas(bx[0], bx[1], cw, ch);
+          handCtx.beginPath();
+          handCtx.moveTo(A.x, A.y);
+          handCtx.lineTo(B.x, B.y);
+          handCtx.stroke();
+        }
+      }
+
+      handCtx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',0.92)';
+      var sz = simple ? PARAM.landmarkPointSize - 1 : PARAM.landmarkPointSize;
+      var drawPt = function (j) {
+        var xy = landmarkXY(lm[j]);
+        var P = mapVideoToCanvas(xy[0], xy[1], cw, ch);
+        handCtx.beginPath();
+        handCtx.arc(P.x, P.y, sz / 2, 0, Math.PI * 2);
+        handCtx.fill();
+      };
+      if (simple) {
+        drawPt(0);
+        for (var si = 0; si < fingerTips.length; si++) drawPt(fingerTips[si]);
+      } else {
+        for (var j = 0; j < lm.length; j++) drawPt(j);
+      }
+
+      if (DEBUG) {
+        handCtx.fillStyle = 'rgba(255,255,100,0.95)';
+        handCtx.font = '11px sans-serif';
+        handCtx.textAlign = 'left';
+        handCtx.fillText((isLeft ? 'L' : 'R') + ' palm', sidePt.x + 8, sidePt.y - 8);
+        handCtx.textAlign = 'center';
+      }
+    }
+  }
+
+  function syncOverlaySize(pw, ph) {
+    if (!handOverlay) return;
+    if (handOverlay.width !== pw || handOverlay.height !== ph) {
+      handOverlay.width = pw;
+      handOverlay.height = ph;
+    }
+  }
+
+  function initCamera() {
+    return new Promise(function (resolve, reject) {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        reject(new Error('此浏览器不支持 getUserMedia，请用 HTTPS 或 localhost 并换用现代浏览器。'));
+        return;
+      }
+      var v = {
+        facingMode: 'user',
+        width: { ideal: PARAM.camIdealWidth },
+        height: { ideal: PARAM.camIdealHeight },
+      };
+      navigator.mediaDevices
+        .getUserMedia({ video: v, audio: false })
+        .then(function (stream) {
+          videoEl.srcObject = stream;
+          var settled = false;
+          function settle() {
+            if (settled) return;
+            settled = true;
+            resolve();
+          }
+          function tryPlay() {
+            var p = videoEl.play();
+            if (p && typeof p.then === 'function') {
+              p.then(settle).catch(settle);
+            } else {
+              settle();
+            }
+          }
+          videoEl.onloadedmetadata = function () {
+            tryPlay();
+          };
+          videoEl.onloadeddata = function () {
+            if (videoEl.videoWidth) tryPlay();
+          };
+        })
+        .catch(function (e) {
+          reject(new Error('无法打开摄像头：' + (e && e.message ? e.message : String(e))));
+        });
+    });
+  }
+
+  function initHandDetector() {
+    return new Promise(function (resolve, reject) {
+      var hpd = window.handPoseDetection;
+      if (typeof window.Hands === 'undefined') {
+        reject(new Error('未找到 window.Hands：请确认已加载 @mediapipe/hands/hands.js'));
+        return;
+      }
+      if (!hpd || typeof hpd.createDetector !== 'function') {
+        reject(new Error('hand-pose-detection 未加载（须先有 handPoseDetection.createDetector）。'));
+        return;
+      }
+      var detCfg = {
+        runtime: PARAM.hpRuntime,
+        modelType: PARAM.hpModelType,
+        maxHands: PARAM.hpMaxHands,
+      };
+      if (PARAM.hpRuntime === 'mediapipe') {
+        detCfg.solutionPath =
+          'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
+      }
+      var chain = Promise.resolve();
+      if (PARAM.hpRuntime === 'tfjs') {
+        if (typeof window.tf === 'undefined') {
+          reject(new Error('TFJS 模式需要 TensorFlow.js'));
+          return;
+        }
+        chain = window.tf
+          .setBackend('webgl')
+          .catch(function () {
+            return window.tf.setBackend('cpu');
+          })
+          .then(function () {
+            return window.tf.ready();
+          });
+      }
+      chain
+        .then(function () {
+          return hpd.createDetector(hpd.SupportedModels.MediaPipeHands, detCfg);
+        })
+        .then(function (det) {
+          handDetector = det;
+          modelReady = true;
+          resolve();
+        })
+        .catch(reject);
+    });
+  }
+
+  function resetBall(serveTo) {
+    const dir = serveTo === 'left' ? -1 : 1;
+    ballX = canvasW / 2;
+    ballY = canvasH / 2;
+    const ang = (Math.random() * 0.9 - 0.45) * Math.PI / 2.2;
+    ballVx = Math.cos(ang) * ballSpeed * dir;
+    ballVy = Math.sin(ang) * ballSpeed;
+  }
+
+  function startRound(serveTo) {
+    roundActive = true;
+    ballSpeed = PARAM.ballSpeedMin;
+    resetBall(serveTo);
+  }
+
+  function setupP5() {
+    new p5(function (s) {
+      s.setup = function () {
+        const c = s.createCanvas(s.windowWidth, s.windowHeight);
+        c.parent('game-layer');
+        videoEl = document.getElementById('cam');
+        handOverlay = document.getElementById('hand-overlay');
+        handCtx = handOverlay ? handOverlay.getContext('2d') : null;
+        syncOverlaySize(s.width, s.height);
+
+        paddleLeftY = s.height / 2;
+        paddleRightY = s.height / 2;
+        ballX = s.width / 2;
+        ballY = s.height / 2;
+        ballVx = 0;
+        ballVy = 0;
+        ballSpeed = PARAM.ballSpeedMin;
+
+        initCamera()
+          .then(function () { return initHandDetector(); })
+          .catch(function (e) {
+            bootError = (e && e.message) ? e.message : String(e);
+          });
+
+        s.textAlign(s.CENTER, s.CENTER);
+      };
+
+      s.windowResized = function () {
+        s.resizeCanvas(s.windowWidth, s.windowHeight);
+        syncOverlaySize(s.width, s.height);
+      };
+
+      s.draw = function () {
+        s.clear();
+
+        var frameNow =
+          typeof performance !== 'undefined' && performance.now
+            ? performance.now()
+            : Date.now();
+        if (winnerBannerText && frameNow >= winnerBannerUntil) {
+          winnerBannerText = '';
+        }
+
+        canvasW = s.width;
+        canvasH = s.height;
+        syncOverlaySize(canvasW, canvasH);
+
+        if (modelReady && videoEl && videoEl.readyState >= 2) {
+          scheduleHandDetection(roundActive);
+        }
+
+        processHandPredictions(latestHands, canvasW, canvasH);
+
+        const inset = PARAM.paddleInset;
+        const pw = PARAM.paddleW;
+        const ph = PARAM.paddleH;
+        const halfH = ph / 2;
+
+        if (leftPalmSeen && leftTargetY != null)
+          paddleLeftY = s.lerp(paddleLeftY, s.constrain(leftTargetY, halfH, s.height - halfH), PARAM.paddleSmooth);
+        if (rightPalmSeen && rightTargetY != null)
+          paddleRightY = s.lerp(paddleRightY, s.constrain(rightTargetY, halfH, s.height - halfH), PARAM.paddleSmooth);
+
+        const kbdSpeed = 12;
+        if (s.keyIsDown(87)) paddleLeftY -= kbdSpeed;
+        if (s.keyIsDown(83)) paddleLeftY += kbdSpeed;
+        if (s.keyIsDown(38)) paddleRightY -= kbdSpeed;
+        if (s.keyIsDown(40)) paddleRightY += kbdSpeed;
+        paddleLeftY = s.constrain(paddleLeftY, halfH, s.height - halfH);
+        paddleRightY = s.constrain(paddleRightY, halfH, s.height - halfH);
+
+        if (roundActive) {
+          ballX += ballVx;
+          ballY += ballVy;
+
+          if (ballY - PARAM.ballR < 0) {
+            ballY = PARAM.ballR;
+            ballVy *= -1;
+          } else if (ballY + PARAM.ballR > s.height) {
+            ballY = s.height - PARAM.ballR;
+            ballVy *= -1;
+          }
+
+          const lx = inset + pw;
+          const rx = s.width - inset - pw;
+
+          if (ballVx < 0 && ballX - PARAM.ballR < lx && ballX > inset) {
+            const py = paddleLeftY;
+            if (ballY > py - halfH - PARAM.ballR && ballY < py + halfH + PARAM.ballR) {
+              applyPaddleHit(py, halfH, lx + PARAM.ballR);
+            }
+          }
+          if (ballVx > 0 && ballX + PARAM.ballR > rx && ballX < s.width - inset) {
+            const py = paddleRightY;
+            if (ballY > py - halfH - PARAM.ballR && ballY < py + halfH + PARAM.ballR) {
+              applyPaddleHit(py, halfH, rx - PARAM.ballR);
+            }
+          }
+
+          if (ballX + PARAM.ballR < 0) {
+            scoreRight++;
+            roundActive = false;
+            if (scoreRight >= PARAM.winScoreTo) {
+              winnerBannerText = '右侧胜利！';
+              winnerBannerUntil = frameNow + PARAM.winBannerMs;
+              scoreLeft = 0;
+              scoreRight = 0;
+            }
+          } else if (ballX - PARAM.ballR > s.width) {
+            scoreLeft++;
+            roundActive = false;
+            if (scoreLeft >= PARAM.winScoreTo) {
+              winnerBannerText = '左侧胜利！';
+              winnerBannerUntil = frameNow + PARAM.winBannerMs;
+              scoreLeft = 0;
+              scoreRight = 0;
+            }
+          }
+        }
+
+        s.stroke(120, 140, 180, 160);
+        s.strokeWeight(2);
+        s.line(s.width / 2, 0, s.width / 2, s.height);
+
+        s.noStroke();
+        s.fill(220, 230, 255, 230);
+        s.rectMode(s.CENTER);
+        s.rect(inset + pw / 2, paddleLeftY, pw, ph, 4);
+        s.rect(s.width - inset - pw / 2, paddleRightY, pw, ph, 4);
+
+        s.fill(255, 210, 120, 240);
+        s.circle(ballX, ballY, PARAM.ballR * 2);
+
+        drawHandsOnOverlay(canvasW, canvasH, roundActive);
+
+        s.textAlign(s.CENTER, s.CENTER);
+        var boardH = s.height * PARAM.scoreBoardTopRatio;
+
+        s.fill(255);
+        var scoreSz = Math.min(PARAM.scoreDisplaySize, s.width * 0.22, boardH * 0.72);
+        scoreSz = Math.max(64, scoreSz);
+        s.textSize(scoreSz);
+        s.text(scoreLeft + '  :  ' + scoreRight, s.width / 2, boardH * 0.52);
+
+        if (winnerBannerText && frameNow < winnerBannerUntil) {
+          s.textSize(Math.min(44, s.width * 0.065));
+          s.fill(255, 210, 90, 255);
+          s.stroke(35, 28, 50, 200);
+          s.strokeWeight(3);
+          s.text(winnerBannerText, s.width / 2, s.height * 0.2);
+          s.noStroke();
+        }
+
+        s.textSize(14);
+        s.fill(180, 190, 210, 220);
+        let tip =
+          '空格：发球 / 继续回合　　先得 ' + PARAM.winScoreTo + ' 分者胜并清零　　MediaPipe Hands（原生双手）';
+        if (bootError) tip = bootError;
+        else if (!modelReady) {
+          tip =
+            PARAM.hpRuntime === 'mediapipe'
+              ? '正在加载 MediaPipe Hands（WASM，首次需拉取资源）…'
+              : '正在加载 MediaPipe Hands（TFJS，首次需下载权重）…';
+        }
+        else if (lastDetectErr) tip = '手势推理错误：' + lastDetectErr;
+        else if (!roundActive && scoreLeft + scoreRight === 0) {
+          tip += '　　W/S 左　↑/↓ 右　　?nolandmarks 关闭手部层';
+        }
+        s.text(tip, s.width / 2, s.height - 28);
+
+        s.textAlign(s.LEFT);
+        s.textSize(13);
+        if (leftPalmSeen) s.fill(120, 220, 160); else s.fill(200, 120, 120);
+        s.text('Left: ' + (leftPalmSeen ? 'OK' : 'none'), 16, s.height - 52);
+        s.textAlign(s.RIGHT);
+        if (rightPalmSeen) s.fill(120, 220, 160); else s.fill(200, 120, 120);
+        s.text('Right: ' + (rightPalmSeen ? 'OK' : 'none'), s.width - 16, s.height - 52);
+        s.textAlign(s.CENTER);
+        s.textSize(11);
+        s.fill(140, 150, 170, 200);
+        s.text(
+          'runtime=' + PARAM.hpRuntime + '  检出=' + lastHandCount + '手',
+          s.width / 2,
+          s.height - 68
+        );
+        s.textAlign(s.CENTER);
+
+        if (!roundActive) {
+          ballX = canvasW / 2;
+          ballY = canvasH / 2;
+          ballVx = 0;
+          ballVy = 0;
+        }
+      };
+
+      s.keyPressed = function () {
+        if (s.key === ' ' || s.keyCode === 32) {
+          if (!roundActive) {
+            const serve = Math.random() < 0.5 ? 'left' : 'right';
+            startRound(serve);
+          }
+        }
+      };
+    });
+  }
+
+  function waitLibs() {
+    var hpd = typeof window !== 'undefined' ? window.handPoseDetection : undefined;
+    if (
+      typeof p5 !== 'undefined' &&
+      typeof window.tf !== 'undefined' &&
+      hpd &&
+      typeof hpd.createDetector === 'function'
+    ) {
+      setupP5();
+      return;
+    }
+    setTimeout(waitLibs, 30);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', waitLibs);
+  } else {
+    waitLibs();
+  }
+})();
+  </script>
+</body>
+</html>
